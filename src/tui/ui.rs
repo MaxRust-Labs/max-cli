@@ -1075,3 +1075,30 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     }
     result
 }
+
+#[cfg(test)]
+mod display_tests {
+    use super::{truncate_to_width, wrap_text};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn narrow_label_keeps_unicode_column_budget() {
+        let label = "界界 test";
+
+        assert_eq!(truncate_to_width(label, 0), "");
+        assert_eq!(truncate_to_width(label, 1), "…");
+        assert_eq!(truncate_to_width(label, 4), "界…");
+        assert_eq!(truncate_to_width(label, 9), label);
+    }
+
+    #[test]
+    fn message_rewrap_keeps_blank_lines_and_wide_characters() {
+        let message = "界界界\n\nтест";
+
+        let wide = wrap_text(message, 8);
+        let narrow = wrap_text(message, 4);
+        assert_eq!(wide, vec!["界界界", "", "тест"]);
+        assert_eq!(narrow, vec!["界界", "界", "", "тест"]);
+        assert!(narrow.iter().all(|line| line.as_str().width() <= 4));
+    }
+}
