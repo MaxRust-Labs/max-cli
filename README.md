@@ -14,4 +14,8 @@ cargo run --locked -- tui
 
 For a first login, see `cargo run --locked -- auth --help`. Keep your session file private. When migrating from the MaxRust workspace, pass the existing file with `--session-file <PATH>` before the subcommand.
 
+## Local settings
+
+Put global flags before the subcommand. For a first run with a custom path, create the directory and run `cargo run --locked -- --session-file ./data/max.session.json auth`. The default JSON session is `./max.session.json`, relative to your working directory. With `--sqlite ./data/max.db`, the CLI uses SQLite instead of the JSON session path; use the same flag for later commands. If a session cannot be read, check that the path points to a file you can read before attempting to sign in again.
+
 [Команды и горячие клавиши](USAGE.ru.md) · [MaxRust](https://github.com/MaxRust-Labs/max-rust)
