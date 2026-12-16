@@ -1287,3 +1287,66 @@ fn parse_i64_list(raw: &str) -> Result<Vec<i64>, std::num::ParseIntError> {
         .map(str::parse)
         .collect()
 }
+
+#[cfg(test)]
+mod config_smoke_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("max-cli-config-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).expect("create isolated test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn first_launch_uses_relative_json_session_path() {
+        let cli = Cli::try_parse_from(["max-cli", "tui"]).expect("parse default flags");
+        assert_eq!(cli.session_file, PathBuf::from("max.session.json"));
+        assert!(cli.sqlite.is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_session_path_distinguishes_missing_from_unreadable() {
+        let dir = TestDir::new();
+        let session = dir.0.join("custom-session.json");
+        let cli = Cli::try_parse_from([
+            std::ffi::OsStr::new("max-cli"),
+            std::ffi::OsStr::new("--session-file"),
+            session.as_os_str(),
+            std::ffi::OsStr::new("tui"),
+        ])
+        .expect("parse custom session path");
+        assert_eq!(cli.session_file, session);
+
+        let missing = ensure_authenticated_store(&cli)
+            .await
+            .expect_err("missing session should request sign-in");
+        assert!(missing.to_string().contains("no session file found"));
+
+        fs::create_dir(&session).expect("place a directory where the session file should be");
+        let unreadable = ensure_authenticated_store(&cli)
+            .await
+            .expect_err("a directory is not a readable session file");
+        assert!(matches!(
+            unreadable.downcast_ref::<max_client::StoreError>(),
+            Some(max_client::StoreError::Io(_))
+        ));
+    }
+}
