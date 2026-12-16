@@ -2,7 +2,7 @@ name: CLI smoke checks
 
 on:
   push:
-    branches: [main, "ci/locked-cli-smoke", "ci/cli-config-smoke"]
+    branches: [main, "ci/locked-cli-smoke", "ci/cli-config-smoke", "ci/cli-offline-regression"]
   pull_request:
 
 permissions:
