@@ -1,0 +1,25 @@
+name: CLI smoke checks
+
+on:
+  push:
+    branches: [main, "ci/locked-cli-smoke"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run locked tests
+        run: cargo test --locked
+      - name: Check CLI help and version without an account
+        run: |
+          cargo run --locked -- --version
+          cargo run --locked -- --help
