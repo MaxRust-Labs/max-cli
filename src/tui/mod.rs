@@ -1089,3 +1089,27 @@ pub async fn run_tui(
     client.shutdown().await;
     Ok(())
 }
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::Focus;
+
+    #[test]
+    fn tab_visits_each_panel_and_wraps_back_to_chats() {
+        let start = Focus::Chats;
+        let input = start.next();
+        let messages = input.next();
+
+        assert_eq!(input, Focus::Input);
+        assert_eq!(messages, Focus::Messages);
+        assert_eq!(messages.next(), start);
+    }
+
+    #[test]
+    fn backtab_reverses_tab_from_every_panel() {
+        for focus in [Focus::Chats, Focus::Input, Focus::Messages] {
+            assert_eq!(focus.next().prev(), focus);
+            assert_eq!(focus.prev().next(), focus);
+        }
+    }
+}
