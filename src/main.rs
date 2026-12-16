@@ -23,7 +23,7 @@ use crate::tui::ui::{format_hhmm, format_short_time, truncate_to_width};
 use crate::tui::TuiOptions;
 
 #[derive(Debug, Parser)]
-#[command(name = "max-cli", about = "MAX primary-device mobile client CLI & TUI")]
+#[command(name = "max-cli", version, about = "MAX primary-device mobile client CLI & TUI")]
 struct Cli {
     /// Target API host
     #[arg(long, default_value = DEFAULT_HOST)]
