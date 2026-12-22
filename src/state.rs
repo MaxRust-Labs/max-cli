@@ -1,6 +1,8 @@
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use max_proto::payload::{Chat, ChatIdRef, Folder, FolderFilter, Message};
+
 pub use max_client::{CachedMessage, ClientCache, ConnectionState, SendStatus};
 
 const NOTICE_TTL: Duration = Duration::from_secs(5);
@@ -36,6 +38,141 @@ impl AppState {
             }
         }
     }
+}
+
+/// Ordered folders respecting `cache.folders_order` when available.
+pub fn ordered_folders(cache: &ClientCache) -> Vec<Folder> {
+    if cache.folders.is_empty() {
+        return Vec::new();
+    }
+    if cache.folders_order.is_empty() {
+        return cache.folders.clone();
+    }
+    let mut out = Vec::with_capacity(cache.folders.len());
+    for id in &cache.folders_order {
+        if let Some(f) = cache.folders.iter().find(|f| &f.id == id) {
+            out.push(f.clone());
+        }
+    }
+    for f in &cache.folders {
+        if !out.iter().any(|existing| existing.id == f.id) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
+/// Check whether a chat belongs to the given MAX folder.
+pub fn chat_matches_folder(cache: &ClientCache, chat: &Chat, folder: &Folder) -> bool {
+    if folder.exclude.contains(&chat.id) {
+        return false;
+    }
+    if folder.include.contains(&chat.id) {
+        return true;
+    }
+    let filters = folder.parsed_filters();
+    if filters.is_empty() {
+        return false;
+    }
+    filters.iter().any(|filter| match filter {
+        FolderFilter::Unread => chat.new_messages > 0,
+        FolderFilter::Read => chat.new_messages == 0,
+        FolderFilter::Channel => chat.chat_type.eq_ignore_ascii_case("CHANNEL"),
+        FolderFilter::Chat => chat.chat_type.eq_ignore_ascii_case("CHAT"),
+        FolderFilter::Dialog => chat.chat_type.eq_ignore_ascii_case("DIALOG"),
+        FolderFilter::Owner => cache.my_id != 0 && chat.owner == Some(cache.my_id),
+        FolderFilter::Mention => chat.last_mention_message_id > 0,
+        FolderFilter::Contact => {
+            chat.chat_type.eq_ignore_ascii_case("DIALOG")
+                && chat
+                    .participants
+                    .keys()
+                    .find(|&&uid| uid != cache.my_id)
+                    .and_then(|uid| cache.contacts.get(uid))
+                    .is_some()
+        }
+        FolderFilter::NotContact => {
+            chat.chat_type.eq_ignore_ascii_case("DIALOG")
+                && chat
+                    .participants
+                    .keys()
+                    .find(|&&uid| uid != cache.my_id)
+                    .and_then(|uid| cache.contacts.get(uid))
+                    .is_none()
+        }
+        FolderFilter::Bot => {
+            chat.chat_type.eq_ignore_ascii_case("DIALOG")
+                && chat
+                    .participants
+                    .keys()
+                    .find(|&&uid| uid != cache.my_id)
+                    .and_then(|uid| cache.contacts.get(uid))
+                    .map(|c| {
+                        c.options
+                            .iter()
+                            .any(|o| o.eq_ignore_ascii_case("BOT") || o.eq_ignore_ascii_case("OFFICIAL"))
+                    })
+                    .unwrap_or(false)
+        }
+        _ => false,
+    })
+}
+
+/// Filter sorted chat IDs by text query and an optional active folder ID.
+pub fn filtered_chat_ids(cache: &ClientCache, search: &str, folder_id: Option<&str>) -> Vec<i64> {
+    let base = cache.sorted_chat_ids(search);
+    let Some(fid) = folder_id else {
+        return base;
+    };
+    let Some(folder) = cache.folders.iter().find(|f| f.id == fid) else {
+        return base;
+    };
+    base.into_iter()
+        .filter(|id| {
+            cache
+                .chats
+                .get(id)
+                .map(|chat| chat_matches_folder(cache, chat, folder))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Sum of unread messages across all cached chats.
+pub fn total_unread_count(cache: &ClientCache) -> i64 {
+    cache
+        .chats
+        .values()
+        .map(|c| i64::from(c.new_messages.max(0)))
+        .sum()
+}
+
+/// Extract the best transcribable media ID (`audioId`, `videoId`, or `fileId`) from a message.
+pub fn transcribable_media_id(msg: &Message) -> Option<i64> {
+    msg.attaches.iter().find_map(|a| {
+        let kind = a.attach_type.to_ascii_uppercase();
+        if kind == "AUDIO" || kind == "VOICE" || kind == "VIDEO" || kind == "VIDEO_NOTE" {
+            a.audio_id.or(a.video_id).or(a.file_id).filter(|&id| id != 0)
+        } else {
+            a.audio_id.filter(|&id| id != 0)
+        }
+    })
+}
+
+/// Resolve a `ChatIdRef` from cached `Chat` metadata for multi-pin RPCs (`240`/`242`).
+pub fn chat_id_ref_for(cache: &ClientCache, chat_id: i64) -> ChatIdRef {
+    match cache.chats.get(&chat_id).map(|c| c.chat_type.as_str()) {
+        Some("CHANNEL") => ChatIdRef::channel(chat_id),
+        Some("CHAT") => ChatIdRef::chat(chat_id),
+        _ => ChatIdRef::dialog(chat_id),
+    }
+}
+
+/// Display text for a cached message, preferring decrypted E2EE text when present.
+pub fn message_display_text(cm: &CachedMessage) -> &str {
+    cm.decrypted_text
+        .as_deref()
+        .unwrap_or(cm.msg.text.as_str())
 }
 
 #[cfg(test)]
@@ -224,5 +361,95 @@ mod tests {
         assert_eq!(cache.my_name, "Я");
         assert_eq!(cache.chat_title(50), "Друг");
         assert_eq!(cache.chat_title(0), "Избранное");
+    }
+
+    #[test]
+    fn folder_filtering_unread_total_and_media_helpers() {
+        use max_proto::payload::MessageAttach;
+
+        let mut cache = ClientCache::new();
+        cache.my_id = 1;
+        cache.chats.insert(
+            10,
+            Chat {
+                id: 10,
+                chat_type: "CHANNEL".into(),
+                title: Some("Новости".into()),
+                new_messages: 3,
+                last_event_time: 5000,
+                ..Default::default()
+            },
+        );
+        cache.chats.insert(
+            20,
+            Chat {
+                id: 20,
+                chat_type: "DIALOG".into(),
+                title: Some("Бот".into()),
+                new_messages: 0,
+                last_event_time: 4000,
+                ..Default::default()
+            },
+        );
+        cache.chats.insert(
+            30,
+            Chat {
+                id: 30,
+                chat_type: "CHAT".into(),
+                title: Some("Команда".into()),
+                new_messages: 2,
+                last_event_time: 3000,
+                ..Default::default()
+            },
+        );
+        cache.folders = vec![
+            Folder {
+                id: "unread".into(),
+                title: "Новые".into(),
+                filters: vec![FolderFilter::Unread.as_i32()],
+                exclude: vec![30],
+                ..Default::default()
+            },
+            Folder {
+                id: "work".into(),
+                title: "Работа".into(),
+                include: vec![30],
+                ..Default::default()
+            },
+        ];
+        cache.folders_order = vec!["work".into(), "unread".into()];
+
+        assert_eq!(total_unread_count(&cache), 5);
+        assert_eq!(
+            ordered_folders(&cache)
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["work", "unread"]
+        );
+        assert_eq!(filtered_chat_ids(&cache, "", Some("unread")), vec![10]);
+        assert_eq!(filtered_chat_ids(&cache, "", Some("work")), vec![30]);
+        assert_eq!(chat_id_ref_for(&cache, 10), ChatIdRef::channel(10));
+        assert_eq!(chat_id_ref_for(&cache, 20), ChatIdRef::dialog(20));
+        assert_eq!(chat_id_ref_for(&cache, 30), ChatIdRef::chat(30));
+
+        let voice = Message {
+            id: 77,
+            attaches: vec![MessageAttach {
+                attach_type: "AUDIO".into(),
+                audio_id: Some(9001),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(transcribable_media_id(&voice), Some(9001));
+
+        let mut cm = CachedMessage::sent(Message {
+            text: "cipher".into(),
+            ..Default::default()
+        });
+        assert_eq!(message_display_text(&cm), "cipher");
+        cm.decrypted_text = Some("plaintext".into());
+        assert_eq!(message_display_text(&cm), "plaintext");
     }
 }

@@ -6,12 +6,15 @@ use max_proto::payload::{Message, Presence};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::state::{AppState, CachedMessage, ClientCache, ConnectionState, SendStatus};
-use crate::tui::{ComposerMode, Focus, TuiApp};
+use crate::state::{
+    message_display_text, ordered_folders, total_unread_count, transcribable_media_id, AppState,
+    CachedMessage, ClientCache, ConnectionState, SendStatus,
+};
+use crate::tui::{ActiveModal, ComposerMode, Focus, TuiApp, QUICK_REACTIONS};
 
 const COLOR_ACCENT: Color = Color::Rgb(90, 175, 255);
 const COLOR_BORDER_INACTIVE: Color = Color::Rgb(75, 82, 99);
@@ -55,7 +58,7 @@ pub fn render(frame: &mut Frame, app: &mut TuiApp, now: Instant) {
         ])
         .split(area);
 
-    render_top_bar(frame, root[0], &app.state);
+    render_top_bar(frame, root[0], app);
 
     let left_width = ((area.width as u32 * 30) / 100).clamp(26, 38) as u16;
     let body = Layout::default()
@@ -66,15 +69,28 @@ pub fn render(frame: &mut Frame, app: &mut TuiApp, now: Instant) {
     render_chat_list(frame, body[0], app);
     render_chat_pane(frame, body[1], app, now);
     render_footer(frame, root[2], app);
+    if app.modal.is_some() {
+        render_modal(frame, area, app);
+    }
 }
 
-fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
-    let my_name = state.cache.read().unwrap().my_name.clone();
-    let profile_label = if my_name.is_empty() {
+fn render_top_bar(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    let state: &AppState = &app.state;
+    let (my_name, unread_total) = {
+        let cache = state.cache.read().unwrap();
+        (cache.my_name.clone(), total_unread_count(&cache))
+    };
+    let mut profile_label = if my_name.is_empty() {
         "MAX".to_owned()
     } else {
         format!("MAX · {my_name}")
     };
+    if unread_total > 0 {
+        profile_label.push_str(&format!(" · непроч.: {unread_total}"));
+    }
+    if !app.options.send_typing {
+        profile_label.push_str(" · [тихий набор]");
+    }
 
     let (conn_dot, conn_text, conn_color) = match &state.connection {
         ConnectionState::Connected => (
@@ -162,12 +178,61 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    app.layout.chat_list_inner = inner;
     if inner.height == 0 || inner.width == 0 {
+        app.layout.chat_list_inner = inner;
         return;
     }
 
     let cache = app.state.cache.read().unwrap();
+    let folders = ordered_folders(&cache);
+    let (folder_bar, list_inner) = if !folders.is_empty() && inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(inner);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, inner)
+    };
+    app.layout.chat_list_inner = list_inner;
+
+    if let Some(bar_area) = folder_bar {
+        let mut spans = Vec::new();
+        let all_active = app.active_folder_id.is_none();
+        spans.push(Span::styled(
+            " Все ",
+            if all_active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COLOR_ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLOR_MUTED)
+            },
+        ));
+        for f in &folders {
+            let active = app.active_folder_id.as_deref() == Some(f.id.as_str());
+            let label = match f.emoji.as_deref() {
+                Some(e) if !e.is_empty() => format!(" {e} {} ", f.title),
+                _ => format!(" {} ", f.title),
+            };
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                label,
+                if active {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(COLOR_MUTED)
+                },
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), bar_area);
+    }
+
+    let inner = list_inner;
 
     if chat_ids.is_empty() {
         let empty_msg = if matches!(app.state.connection, ConnectionState::Connecting)
@@ -229,10 +294,12 @@ fn render_chat_list(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         };
 
         let unread = chat.map(|c| c.new_messages).unwrap_or(0);
-        let badge = if unread > 0 {
-            format!("[{unread}] ")
-        } else {
-            String::new()
+        let has_mention = chat.map(|c| c.last_mention_message_id > 0).unwrap_or(false);
+        let badge = match (has_mention, unread > 0) {
+            (true, true) => format!("@[{unread}] "),
+            (true, false) => "@ ".to_owned(),
+            (false, true) => format!("[{unread}] "),
+            (false, false) => String::new(),
         };
 
         let time_str = chat
@@ -459,6 +526,40 @@ fn render_messages_panel(frame: &mut Frame, area: Rect, app: &mut TuiApp, now: I
         return;
     };
 
+    let pin_banner = cache.chats.get(&chat_id).and_then(|c| {
+        c.pinned_message.as_ref().map(|pm| {
+            let count = cache
+                .pinned_states
+                .get(&chat_id)
+                .and_then(|ps| ps.total_pinned_messages_count)
+                .unwrap_or(1);
+            let tag = if count > 1 {
+                format!(" 📌 [{count}] ")
+            } else {
+                " 📌 ".to_owned()
+            };
+            format!("{tag}{}", pm.preview())
+        })
+    });
+    let (pin_area, inner) = if pin_banner.is_some() && inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(inner);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, inner)
+    };
+    if let (Some(p_area), Some(text)) = (pin_area, pin_banner) {
+        let fit = truncate_to_width(&text, p_area.width as usize);
+        let pad = (p_area.width as usize).saturating_sub(UnicodeWidthStr::width(fit.as_str()));
+        let line = Line::from(vec![
+            Span::styled(fit, Style::default().fg(COLOR_ATTACH).bg(COLOR_HEADER_BG)),
+            Span::styled(" ".repeat(pad), Style::default().bg(COLOR_HEADER_BG)),
+        ]);
+        frame.render_widget(Paragraph::new(line), p_area);
+    }
+
     let msgs = cache.messages.get(&chat_id).map(Vec::as_slice).unwrap_or(&[]);
 
     if msgs.is_empty() {
@@ -566,17 +667,7 @@ fn push_message_lines(
     let edited_tag = if cm.msg.is_edited() { " (ред.)" } else { "" };
 
     let status_span = if outgoing {
-        match &cm.status {
-            SendStatus::Pending => Span::styled(" ⏳", Style::default().fg(COLOR_WARN).bg(bg)),
-            SendStatus::Sent => {
-                if cache.is_message_read(chat_id, cm) {
-                    Span::styled(" ✓✓", Style::default().fg(COLOR_ACCENT).bg(bg))
-                } else {
-                    Span::styled(" ✓", Style::default().fg(COLOR_MUTED).bg(bg))
-                }
-            }
-            SendStatus::Failed(_) => Span::styled(" ✗", Style::default().fg(COLOR_ERR).bg(bg)),
-        }
+        send_status_span(&cm.status, cache.is_message_read(chat_id, cm), bg)
     } else {
         Span::raw("")
     };
@@ -693,21 +784,52 @@ fn push_message_lines(
                 .add_modifier(Modifier::ITALIC),
         ));
         out.push(line);
-    } else if !cm.msg.text.is_empty() {
-        for wrapped in wrap_text(&cm.msg.text, max_body_width) {
-            let line = if right_align {
-                Line::from(vec![
-                    Span::styled(wrapped, Style::default().fg(COLOR_TEXT).bg(bg)),
-                    Span::styled(" ", Style::default().bg(bg)),
-                ])
-                .alignment(Alignment::Right)
-            } else {
-                Line::from(vec![
-                    Span::styled("  ", Style::default().bg(bg)),
-                    Span::styled(wrapped, Style::default().fg(COLOR_TEXT).bg(bg)),
-                ])
-            };
-            out.push(line);
+    } else {
+        if cm.deleted_remotely_at.is_some() {
+            out.push(Line::from(Span::styled(
+                "  [Удалено удалённо]",
+                Style::default()
+                    .fg(COLOR_WARN)
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
+        let body_text = message_display_text(cm);
+        if !body_text.is_empty() {
+            for wrapped in wrap_text(body_text, max_body_width) {
+                let line = if right_align {
+                    Line::from(vec![
+                        Span::styled(wrapped, Style::default().fg(COLOR_TEXT).bg(bg)),
+                        Span::styled(" ", Style::default().bg(bg)),
+                    ])
+                    .alignment(Alignment::Right)
+                } else {
+                    Line::from(vec![
+                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled(wrapped, Style::default().fg(COLOR_TEXT).bg(bg)),
+                    ])
+                };
+                out.push(line);
+            }
+        }
+    }
+
+    if let Some(media_id) = transcribable_media_id(&cm.msg) {
+        if let Some(tr) = cache.transcription(chat_id, cm.msg.id, media_id) {
+            if let Some(text) = tr.text.as_deref().filter(|s| !s.is_empty()) {
+                for wrapped in wrap_text(&format!("🎤 {text}"), max_body_width) {
+                    out.push(Line::from(vec![
+                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled(
+                            wrapped,
+                            Style::default()
+                                .fg(COLOR_MUTED)
+                                .bg(bg)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
         }
     }
 
@@ -743,15 +865,41 @@ fn push_message_lines(
         }
     }
 
-    if let SendStatus::Failed(reason) = &cm.status {
-        let err_line = format!("  Ошибка отправки: {reason}");
-        out.push(Line::from(Span::styled(
-            truncate_to_width(&err_line, width),
-            Style::default().fg(COLOR_ERR).bg(bg),
-        )));
+    match &cm.status {
+        SendStatus::Failed(reason) => {
+            let err_line = format!("  Ошибка отправки: {reason}");
+            out.push(Line::from(Span::styled(
+                truncate_to_width(&err_line, width),
+                Style::default().fg(COLOR_ERR).bg(bg),
+            )));
+        }
+        SendStatus::Uncertain(reason) => {
+            let warn_line = format!("  Не подтверждено: {reason}");
+            out.push(Line::from(Span::styled(
+                truncate_to_width(&warn_line, width),
+                Style::default().fg(COLOR_WARN).bg(bg),
+            )));
+        }
+        SendStatus::Pending | SendStatus::Sending | SendStatus::Sent => {}
     }
 
     out.push(Line::raw(""));
+}
+
+fn send_status_span(status: &SendStatus, is_read: bool, bg: Color) -> Span<'static> {
+    match status {
+        SendStatus::Pending => Span::styled(" ⏳", Style::default().fg(COLOR_WARN).bg(bg)),
+        SendStatus::Sending => Span::styled(" …", Style::default().fg(COLOR_WARN).bg(bg)),
+        SendStatus::Uncertain(_) => Span::styled(" ?", Style::default().fg(COLOR_WARN).bg(bg)),
+        SendStatus::Sent => {
+            if is_read {
+                Span::styled(" ✓✓", Style::default().fg(COLOR_ACCENT).bg(bg))
+            } else {
+                Span::styled(" ✓", Style::default().fg(COLOR_MUTED).bg(bg))
+            }
+        }
+        SendStatus::Failed(_) => Span::styled(" ✗", Style::default().fg(COLOR_ERR).bg(bg)),
+    }
 }
 
 fn render_mode_banner(frame: &mut Frame, area: Rect, app: &TuiApp) {
@@ -899,18 +1047,269 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     } else {
         let hint = match app.focus {
             Focus::Chats => {
-                " Tab: панель │ ↑↓: выбор │ Enter: открыть │ /: поиск │ m: прочит. │ Ctrl+Q: выход"
+                " Tab: панель │ ↑↓: выбор │ []: папка │ /: поиск │ i: инфо │ m: прочит. │ ?: справка │ Ctrl+Q: выход"
             }
             Focus::Input => {
-                " Tab: панель │ Enter: отпр. │ Alt+Enter: перенос │ Ctrl+U: старые │ Ctrl+R: ответ │ Esc: чаты │ Ctrl+Q: выход"
+                " Tab: панель │ Enter: отпр. │ Alt+Enter: перенос │ /help: команды │ Ctrl+F: поиск │ Esc: чаты"
             }
             Focus::Messages => {
-                " Tab: панель │ ↑↓: сообщ. │ PgUp: старые │ r/e/d: отв./ред./уд. │ l: 👍 │ m: проч. │ End: вниз │ Ctrl+Q: выход"
+                " Tab: панель │ r/e/d/f: отв/ред/уд/пересл │ p: закреп │ t: текст │ l/L: реакц. │ x: повтор │ s: поиск │ ?: справка"
             }
         };
         Line::from(Span::styled(hint, Style::default().fg(COLOR_MUTED)))
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn render_modal(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    let Some(modal) = &app.modal else {
+        return;
+    };
+    let (title, popup_area, lines): (&str, Rect, Vec<Line<'static>>) = match modal {
+        ActiveModal::Help => (
+            " Справка по клавишам и командам (Esc/F1/? — закрыть) ",
+            centered_rect(76, 80, area),
+            vec![
+                Line::from(Span::styled(
+                    "Глобальные клавиши",
+                    Style::default().fg(COLOR_ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  Tab / Shift+Tab   переключить панель (Чаты → Ввод → Сообщения)"),
+                Line::from("  Ctrl+F            поиск сообщений в активном чате"),
+                Line::from("  Ctrl+L            догрузить все чаты (CHATS_LIST 53)"),
+                Line::from("  Ctrl+U / Ctrl+R   загрузить старую историю / ответить"),
+                Line::from("  Ctrl+T            вкл/выкл индикацию набора"),
+                Line::from("  F5 / F1 / Ctrl+Q  переподключение / справка / выход"),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Панель чатов / сообщений",
+                    Style::default().fg(COLOR_ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  [ / ]             переключить папку чатов"),
+                Line::from("  /                 фильтр списка чатов · i — инфо о чате"),
+                Line::from("  r / e / d / f     ответ / правка / удаление / пересылка"),
+                Line::from("  l / L (a)         👍 / выбор реакции из списка (1–8, c — снять)"),
+                Line::from("  p / t / x         закрепить / расшифровать / повторить outbox"),
+                Line::from("  s / m             поиск в чате / отметить прочитанным"),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Команды в поле ввода (//текст — отправить с /)",
+                    Style::default().fg(COLOR_ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  /photo <путь> [подпись]    /file <путь> [подпись]"),
+                Line::from("  /voice <путь> [--encode]   /circle <путь> [--encode]"),
+                Line::from("  /forward <chat_id> <msg_id> [текст]"),
+                Line::from("  /pin  /unpin  /unpin-all  /transcribe  /stats  /search <q>"),
+                Line::from("  /info  /read  /loadchats  /retry  /typing [on|off]"),
+                Line::from("  /stop-location  /hide  /clear [--for-all]  /leave  /quit"),
+            ],
+        ),
+        ActiveModal::ChatInfo { lines, .. } => (
+            " Информация о чате (Esc/i — закрыть) ",
+            centered_rect(64, 58, area),
+            lines
+                .iter()
+                .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(COLOR_TEXT))))
+                .collect(),
+        ),
+        ActiveModal::Reactions { selected, .. } => {
+            let mut row = Vec::new();
+            for (idx, emoji) in QUICK_REACTIONS.iter().enumerate() {
+                let is_sel = idx == *selected;
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(COLOR_TEXT)
+                };
+                row.push(Span::styled(format!(" {}:{emoji} ", idx + 1), style));
+                row.push(Span::raw(" "));
+            }
+            (
+                " Выберите реакцию (Enter/1–8 · c — снять · Esc) ",
+                centered_rect(62, 22, area),
+                vec![
+                    Line::raw(""),
+                    Line::from(row).alignment(Alignment::Center),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "←/→ для выбора, Enter — поставить, c — убрать свою реакцию",
+                        Style::default().fg(COLOR_MUTED),
+                    ))
+                    .alignment(Alignment::Center),
+                ],
+            )
+        }
+        ActiveModal::Forward {
+            filter, selected, ..
+        } => {
+            let cache = app.state.cache.read().unwrap();
+            let candidates = cache.sorted_chat_ids(filter.as_str());
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled(" Фильтр: ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(filter.as_str().to_owned(), Style::default().fg(COLOR_TEXT)),
+                ]),
+                Line::raw(""),
+            ];
+            let max_items = 14usize;
+            let start = selected.saturating_sub(max_items / 2);
+            for (idx, &cid) in candidates.iter().enumerate().skip(start).take(max_items) {
+                let active = idx == *selected;
+                let style = if active {
+                    Style::default()
+                        .fg(COLOR_TEXT)
+                        .bg(COLOR_SELECTED_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(COLOR_TEXT)
+                };
+                let prefix = if active { "▸ " } else { "  " };
+                out.push(Line::from(Span::styled(
+                    format!("{prefix}{} ({cid})", cache.chat_title(cid)),
+                    style,
+                )));
+            }
+            if candidates.is_empty() {
+                out.push(Line::from(Span::styled(
+                    "  Чаты не найдены",
+                    Style::default().fg(COLOR_MUTED),
+                )));
+            }
+            (
+                " Переслать сообщение (↑↓ · Enter · Esc) ",
+                centered_rect(60, 62, area),
+                out,
+            )
+        }
+        ActiveModal::SearchMessages {
+            query,
+            results,
+            selected,
+            loading,
+            editing_query,
+            ..
+        } => {
+            let cache = app.state.cache.read().unwrap();
+            let mode_hint = if *editing_query {
+                "[ввод запроса]"
+            } else {
+                "[выбор результата]"
+            };
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled(" Запрос: ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(query.as_str().to_owned(), Style::default().fg(COLOR_TEXT)),
+                    Span::styled(format!("  {mode_hint}"), Style::default().fg(COLOR_MUTED)),
+                ]),
+                Line::raw(""),
+            ];
+            if *loading {
+                out.push(Line::from(Span::styled(
+                    "  Идёт поиск...",
+                    Style::default().fg(COLOR_WARN),
+                )));
+            } else if results.is_empty() {
+                out.push(Line::from(Span::styled(
+                    "  Нет результатов (введите текст и нажмите Enter)",
+                    Style::default().fg(COLOR_MUTED),
+                )));
+            } else {
+                for (idx, msg) in results.iter().enumerate().take(16) {
+                    let active = !*editing_query && idx == *selected;
+                    let style = if active {
+                        Style::default()
+                            .fg(COLOR_TEXT)
+                            .bg(COLOR_SELECTED_BG)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(COLOR_TEXT)
+                    };
+                    let prefix = if active { "▸ " } else { "  " };
+                    let ts = format_short_time(msg.time);
+                    let sender = cache.sender_label(msg.sender);
+                    out.push(Line::from(Span::styled(
+                        format!("{prefix}[{ts}] #{id} {sender}: {}", msg.preview(), id = msg.id),
+                        style,
+                    )));
+                }
+            }
+            (
+                " Поиск по сообщениям (Tab: запрос/список · Enter · Esc) ",
+                centered_rect(76, 68, area),
+                out,
+            )
+        }
+        ActiveModal::ConfirmLeave { title, .. } => (
+            " Подтверждение ",
+            centered_rect(54, 22, area),
+            vec![
+                Line::raw(""),
+                Line::from(format!("Покинуть чат «{title}»?")).alignment(Alignment::Center),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "[y / Enter: выйти]   [n / Esc: отмена]",
+                    Style::default().fg(COLOR_WARN),
+                ))
+                .alignment(Alignment::Center),
+            ],
+        ),
+        ActiveModal::ConfirmClear { title, for_all, .. } => {
+            let scope = if *for_all { "для всех" } else { "у себя" };
+            (
+                " Подтверждение ",
+                centered_rect(56, 22, area),
+                vec![
+                    Line::raw(""),
+                    Line::from(format!("Очистить историю «{title}» ({scope})?"))
+                        .alignment(Alignment::Center),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "[y / Enter: очистить]   [n / Esc: отмена]",
+                        Style::default().fg(COLOR_ERR),
+                    ))
+                    .alignment(Alignment::Center),
+                ],
+            )
+        }
+    };
+
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(COLOR_ACCENT))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(COLOR_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let widget = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, popup_area);
 }
 
 fn date_divider_line(date: NaiveDate, width: usize) -> Line<'static> {
@@ -1100,5 +1499,80 @@ mod display_tests {
         assert_eq!(wide, vec!["界界界", "", "тест"]);
         assert_eq!(narrow, vec!["界界", "界", "", "тест"]);
         assert!(narrow.iter().all(|line| line.as_str().width() <= 4));
+    }
+
+    #[test]
+    fn send_status_renders_all_variants_and_detail_lines() {
+        use super::{push_message_lines, send_status_span, COLOR_ACCENT, COLOR_ERR, COLOR_MUTED, COLOR_WARN};
+        use crate::state::{CachedMessage, ClientCache, SendStatus};
+        use max_proto::payload::Message;
+        use ratatui::style::Color;
+
+        let pending = send_status_span(&SendStatus::Pending, false, Color::Reset);
+        assert_eq!(pending.content.as_ref(), " ⏳");
+        assert_eq!(pending.style.fg, Some(COLOR_WARN));
+
+        let sending = send_status_span(&SendStatus::Sending, false, Color::Reset);
+        assert_eq!(sending.content.as_ref(), " …");
+        assert_eq!(sending.style.fg, Some(COLOR_WARN));
+
+        let uncertain = send_status_span(&SendStatus::Uncertain("timeout".into()), false, Color::Reset);
+        assert_eq!(uncertain.content.as_ref(), " ?");
+        assert_eq!(uncertain.style.fg, Some(COLOR_WARN));
+
+        let sent = send_status_span(&SendStatus::Sent, false, Color::Reset);
+        assert_eq!(sent.content.as_ref(), " ✓");
+        assert_eq!(sent.style.fg, Some(COLOR_MUTED));
+
+        let read = send_status_span(&SendStatus::Sent, true, Color::Reset);
+        assert_eq!(read.content.as_ref(), " ✓✓");
+        assert_eq!(read.style.fg, Some(COLOR_ACCENT));
+
+        let failed = send_status_span(&SendStatus::Failed("denied".into()), false, Color::Reset);
+        assert_eq!(failed.content.as_ref(), " ✗");
+        assert_eq!(failed.style.fg, Some(COLOR_ERR));
+
+        let mut cache = ClientCache::new();
+        cache.my_id = 10;
+
+        let make_cm = |status| CachedMessage {
+            msg: Message {
+                id: 0,
+                time: 1000,
+                sender: 10,
+                text: "Привет".into(),
+                ..Default::default()
+            },
+            status,
+            deleted_remotely_at: None,
+            edit_count: 0,
+            decrypted_text: None,
+        };
+
+        let mut uncertain_lines = Vec::new();
+        push_message_lines(
+            &mut uncertain_lines,
+            &cache,
+            1,
+            &make_cm(SendStatus::Uncertain("нет ответа".into())),
+            60,
+            false,
+        );
+        assert!(uncertain_lines
+            .iter()
+            .any(|l| l.to_string().contains("Не подтверждено: нет ответа")));
+
+        let mut failed_lines = Vec::new();
+        push_message_lines(
+            &mut failed_lines,
+            &cache,
+            1,
+            &make_cm(SendStatus::Failed("ошибка сети".into())),
+            60,
+            false,
+        );
+        assert!(failed_lines
+            .iter()
+            .any(|l| l.to_string().contains("Ошибка отправки: ошибка сети")));
     }
 }

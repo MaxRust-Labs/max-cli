@@ -1,3 +1,4 @@
+mod commands;
 mod state;
 mod tui;
 
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 use clap::{Parser, Subcommand};
 use max_client::{
     AuthCheckpoint, AuthOutcome, E2eeManager, JsonFileStore, MaxClient, MaxClientBuilder,
-    SendMessageBuilder, SessionStore, SqliteStore,
+    ResourceProfile, SendMessageBuilder, SessionStore, SqliteStore,
 };
 use max_core::{Clock, SystemClock};
 use max_proto::payload::{
@@ -53,6 +54,22 @@ struct Cli {
     #[arg(long)]
     sqlite: Option<PathBuf>,
 
+    /// Keep remotely deleted messages visible in cache/TUI instead of removing them
+    #[arg(long, default_value_t = false)]
+    preserve_deleted: bool,
+
+    /// In-memory cache resource profile: compact | standard | desktop
+    #[arg(long, default_value = "standard")]
+    resource_profile: String,
+
+    /// Optional RPC request timeout in seconds
+    #[arg(long)]
+    timeout_secs: Option<u64>,
+
+    /// Optional custom deviceId sent in SESSION_INIT (6)
+    #[arg(long)]
+    device_id: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -86,7 +103,11 @@ enum Command {
         no_typing: bool,
     },
     /// List chats with resolved contact names, unread counters, and last message previews.
-    Chats,
+    Chats {
+        /// Walk all CHATS_LIST (53) pages instead of showing only LOGIN chats
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
     /// Print recent messages for a chat (--chat 0 targets Saved Messages).
     History {
         /// Target chat ID (0 = Saved Messages / Избранное)
@@ -304,6 +325,8 @@ enum Command {
         #[arg(long)]
         media: i64,
     },
+    #[command(flatten)]
+    Ext(commands::ExtCommand),
 }
 
 fn init_logging(command: &Command) -> Result<(), Box<dyn std::error::Error>> {
@@ -321,7 +344,7 @@ fn init_logging(command: &Command) -> Result<(), Box<dyn std::error::Error>> {
                     .init();
             }
         }
-        Command::Chats
+        Command::Chats { .. }
         | Command::History { .. }
         | Command::Send { .. }
         | Command::Search { .. }
@@ -392,6 +415,21 @@ async fn make_builder(cli: &Cli) -> Result<MaxClientBuilder, Box<dyn std::error:
     if let Some(apk) = &cli.apk {
         builder = builder.apk_integrity(apk);
     }
+    if cli.preserve_deleted {
+        builder = builder.preserve_deleted_messages(true);
+    }
+    let profile = match cli.resource_profile.to_ascii_lowercase().as_str() {
+        "compact" => ResourceProfile::Compact,
+        "desktop" => ResourceProfile::Desktop,
+        _ => ResourceProfile::Standard,
+    };
+    builder = builder.resource_profile(profile);
+    if let Some(secs) = cli.timeout_secs {
+        builder = builder.request_timeout(Duration::from_secs(secs.max(1)));
+    }
+    if let Some(device_id) = &cli.device_id {
+        builder = builder.device_id(device_id.clone());
+    }
     Ok(builder)
 }
 
@@ -415,13 +453,27 @@ async fn ensure_authenticated_store(cli: &Cli) -> Result<(), Box<dyn std::error:
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    init_logging(&cli.command)?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(4 * 1024 * 1024)
-        .build()?;
-    rt.block_on(Box::pin(run_cli(cli)))
+    // Windows default main-thread stack is 1 MiB; clap's debug command builder for the full
+    // subcommand surface plus the client runtime needs more headroom.
+    let handle = std::thread::Builder::new()
+        .name("max-cli-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            let cli = Cli::parse();
+            init_logging(&cli.command).map_err(|e| e.to_string())?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(4 * 1024 * 1024)
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(Box::pin(run_cli(cli)))
+                .map_err(|e| e.to_string())
+        })?;
+    match handle.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err("max-cli main thread panicked".into()),
+    }
 }
 
 async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -530,7 +582,8 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if auth.has_login_token() {
-                println!("Login token saved to {:?}", cli.session_file);
+                let target = cli.sqlite.as_deref().unwrap_or(cli.session_file.as_path());
+                println!("Login token saved to {target:?}");
                 let resp = auth.login(true).await?;
                 let name = resp
                     .profile
@@ -579,9 +632,12 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             tui::run_tui(client, options).await
         }
-        Command::Chats => {
+        Command::Chats { all } => {
             ensure_authenticated_store(&cli).await?;
             let client = make_builder(&cli).await?.auto_reconnect(false).connect().await?;
+            if *all {
+                let _ = client.chats().list_all_deduped(50).await?;
+            }
             let _ = client.contacts().resolve_missing_from_cache().await;
 
             {
@@ -1275,6 +1331,17 @@ async fn run_v11_cli(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             client.shutdown().await;
             Ok(())
+        }
+        Command::Ext(ext) => {
+            if let Some(()) = commands::run_offline_sqlite(ext, cli.sqlite.as_deref()).await? {
+                return Ok(());
+            }
+            ensure_authenticated_store(cli).await?;
+            let client = make_builder(cli).await?.auto_reconnect(false).connect().await?;
+            let now_ms = SystemClock.now_millis();
+            let res = commands::run_ext_command(ext, &client, now_ms).await;
+            client.shutdown().await;
+            res
         }
         _ => unreachable!(),
     }
